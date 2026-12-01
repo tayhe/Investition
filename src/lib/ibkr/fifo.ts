@@ -8,6 +8,85 @@ interface Lot {
   isShort: boolean;
 }
 
+interface Split {
+  date: number; // UTC ms of first day with post-split quantity
+  factor: number; // post-split shares per pre-split share
+}
+
+/**
+ * Detects stock splits from DailyPosition history: quantity changes between two
+ * consecutive days with no trade in between, whose ratio is an integer (or 1/integer)
+ * and is mirrored by the inverse price move. Flex XML carries no CorporateAction rows.
+ */
+async function detectSplits(accountIds: string[]): Promise<Map<string, Split[]>> {
+  const [daily, trades] = await Promise.all([
+    db.dailyPosition.findMany({
+      where: { accountId: { in: accountIds } },
+      orderBy: { date: "asc" },
+      select: { accountId: true, securityId: true, date: true, quantity: true, marketPrice: true },
+    }),
+    db.trade.findMany({
+      where: { accountId: { in: accountIds } },
+      select: { accountId: true, securityId: true, executedAt: true },
+    }),
+  ]);
+
+  const dayKey = (d: Date) => d.toISOString().slice(0, 10);
+  const tradeDays = new Set(trades.map((t) => `${t.accountId}|${t.securityId}|${dayKey(t.executedAt)}`));
+  const tradeDates = new Map<string, number[]>();
+  for (const t of trades) {
+    const k = `${t.accountId}|${t.securityId}`;
+    if (!tradeDates.has(k)) tradeDates.set(k, []);
+    tradeDates.get(k)!.push(t.executedAt.getTime());
+  }
+
+  const result = new Map<string, Split[]>();
+  const prev = new Map<string, (typeof daily)[number]>();
+  for (const row of daily) {
+    const k = `${row.accountId}|${row.securityId}`;
+    const p = prev.get(k);
+    prev.set(k, row);
+    if (!p) continue;
+
+    const q0 = Number(p.quantity);
+    const q1 = Number(row.quantity);
+    const px0 = Number(p.marketPrice);
+    const px1 = Number(row.marketPrice);
+    if (q0 === 0 || q1 === 0 || q0 === q1 || px0 <= 0 || px1 <= 0) continue;
+
+    // Any trade in (p.date, row.date] makes the quantity change ambiguous
+    const lo = p.date.getTime();
+    const hi = row.date.getTime();
+    if ((tradeDates.get(k) || []).some((t) => t > lo && t < hi + 86400000)) continue;
+    if (tradeDays.has(`${k}|${dayKey(row.date)}`)) continue;
+
+    const ratio = q1 / q0;
+    const inv = ratio >= 1 ? ratio : 1 / ratio;
+    if (Math.abs(inv - Math.round(inv)) > 0.001 || Math.round(inv) < 2) continue;
+    const priceRatio = px1 / px0;
+    if (Math.abs(priceRatio * ratio - 1) > 0.5) continue; // value roughly preserved
+
+    const list = result.get(row.securityId) || [];
+    if (!list.some((s) => s.date === hi)) list.push({ date: hi, factor: ratio });
+    result.set(row.securityId, list);
+  }
+  for (const list of result.values()) list.sort((a, b) => a.date - b.date);
+  return result;
+}
+
+/** Rescales open lots for every split that took effect on or before the trade time. */
+function applySplits(lots: Lot[], splits: Split[] | undefined, state: { idx: number }, tradeTime: number) {
+  if (!splits) return;
+  while (state.idx < splits.length && splits[state.idx].date <= tradeTime) {
+    const f = splits[state.idx].factor;
+    for (const lot of lots) {
+      lot.quantity *= f;
+      lot.costPerUnit /= f;
+    }
+    state.idx++;
+  }
+}
+
 export interface FifoPositionResult {
   securityId: string;
   symbol: string;
@@ -25,6 +104,8 @@ export async function calculateFifoCostBasis(
     orderBy: { executedAt: "asc" },
   });
 
+  const splitsBySec = await detectSplits([accountId]);
+  const splitState = new Map<string, { idx: number }>();
   const lotsMap = new Map<string, Lot[]>();
   const securityInfoMap = new Map<string, { symbol: string; multiplier: number }>();
 
@@ -37,6 +118,8 @@ export async function calculateFifoCostBasis(
     }
 
     const lots = lotsMap.get(secId)!;
+    if (!splitState.has(secId)) splitState.set(secId, { idx: 0 });
+    applySplits(lots, splitsBySec.get(secId), splitState.get(secId)!, trade.executedAt.getTime());
     const qty = Math.abs(Number(trade.quantity));
     if (qty === 0) continue;
 
@@ -92,6 +175,7 @@ export async function calculateFifoCostBasis(
   const result = new Map<string, FifoPositionResult>();
 
   for (const [secId, lots] of lotsMap) {
+    applySplits(lots, splitsBySec.get(secId), splitState.get(secId)!, Infinity);
     if (lots.length === 0) continue;
 
     const longLots = lots.filter((l) => !l.isShort);
@@ -183,9 +267,11 @@ export async function updatePositionsWithFifo(accountId: string) {
 
 /**
  * Calculates total realized P&L by currency for one or more accounts using FIFO trade matching.
+ * With `year`, all trades still feed the FIFO lots, but only closes executed in that (UTC) year are counted.
  */
 export async function calculateRealizedPnl(
-  accountIds: string[] | string
+  accountIds: string[] | string,
+  year?: number
 ): Promise<Map<string, number>> {
   const ids = Array.isArray(accountIds) ? accountIds : [accountIds];
   const trades = await db.trade.findMany({
@@ -194,6 +280,8 @@ export async function calculateRealizedPnl(
     orderBy: { executedAt: "asc" },
   });
 
+  const splitsBySec = await detectSplits(ids);
+  const splitState = new Map<string, { idx: number }>();
   const lotsMap = new Map<string, Lot[]>();
   const realizedByCurrency = new Map<string, number>();
 
@@ -204,6 +292,8 @@ export async function calculateRealizedPnl(
     }
 
     const lots = lotsMap.get(secId)!;
+    if (!splitState.has(secId)) splitState.set(secId, { idx: 0 });
+    applySplits(lots, splitsBySec.get(secId), splitState.get(secId)!, trade.executedAt.getTime());
     const qty = Math.abs(Number(trade.quantity));
     if (qty === 0) continue;
 
@@ -252,7 +342,7 @@ export async function calculateRealizedPnl(
       }
     }
 
-    if (tradeRealized !== 0) {
+    if (tradeRealized !== 0 && (year === undefined || trade.executedAt.getUTCFullYear() === year)) {
       realizedByCurrency.set(cur, (realizedByCurrency.get(cur) || 0) + tradeRealized);
     }
   }

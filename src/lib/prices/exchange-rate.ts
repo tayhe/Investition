@@ -129,6 +129,8 @@ export async function getLatestRatesMap(): Promise<Map<string, number>> {
   return map;
 }
 
+const warnedMissingRates = new Set<string>();
+
 export function convertCurrency(
   amount: number,
   from: string,
@@ -152,6 +154,11 @@ export function convertCurrency(
         (rates.get(`USD_${to}`) ? 1 / rates.get(`USD_${to}`)! : null);
   if (fromToUsd !== null && toToUsd !== null && toToUsd > 0) {
     return (amount * fromToUsd) / toToUsd;
+  }
+  const key = `${from}_${to}`;
+  if (!warnedMissingRates.has(key)) {
+    warnedMissingRates.add(key);
+    console.error(`[exchange-rate] No rate for ${from} -> ${to}; amount returned unconverted`);
   }
   return amount;
 }

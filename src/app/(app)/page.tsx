@@ -7,7 +7,7 @@ import { getLatestPrices } from "@/lib/prices/cache";
 import { calculateRealizedPnl } from "@/lib/ibkr/fifo";
 import { parseCashFlowsByDate } from "@/lib/ibkr/flex";
 import { convertCurrency, getLatestRatesMap } from "@/lib/prices/exchange-rate";
-import { calculatePositionMetrics } from "@/lib/portfolio/calc";
+import { calculatePositionMetrics, combineDailyTotals, alignFlowsToDates } from "@/lib/portfolio/calc";
 
 async function getDashboardData() {
   const session = await auth();
@@ -36,7 +36,7 @@ async function getDashboardData() {
       orderBy: { date: "asc" },
     }),
     getLatestRatesMap(),
-    calculateRealizedPnl(accountIds),
+    calculateRealizedPnl(accountIds, currentYear),
     db.flexCache.findMany({
       where: { accountId: { in: accountIds } },
     }),
@@ -73,58 +73,41 @@ async function getDashboardData() {
 
   const totalTradePnl = realizedPnl + unrealizedPnl;
 
-  // Calculate net deposits (出入金) across accounts for current year
-  let netDeposits = 0;
-  const cashFlowsByAccountDate = new Map<string, Map<string, number>>();
+  // External cash flows (in base currency) by date, current year only
+  const rawFlows = new Map<string, number>();
   for (const fc of flexCaches) {
-    const flows = parseCashFlowsByDate(fc.xml);
-    cashFlowsByAccountDate.set(fc.accountId, flows);
     const acc = accounts.find((a) => a.id === fc.accountId);
     const cur = acc?.currency || baseCurrency;
-    for (const [dateStr, amt] of flows.entries()) {
+    for (const [dateStr, amt] of parseCashFlowsByDate(fc.xml).entries()) {
       if (dateStr >= yearStartStr) {
-        netDeposits += convertCurrency(amt, cur, baseCurrency, rates);
+        rawFlows.set(dateStr, (rawFlows.get(dateStr) || 0) + convertCurrency(amt, cur, baseCurrency, rates));
       }
     }
   }
 
-  // Group snapshots by date across accounts
+  // Combine multi-account snapshots by date (carrying forward missing accounts)
   const accountCurrencyMap = new Map(accounts.map((a) => [a.id, a.currency]));
-  const dateMap = new Map<string, { totalValue: number; cashFlow: number }>();
-
-  for (const s of snapshots) {
-    const dateKey = s.date.toISOString().split("T")[0];
-    const accCurrency = s.currency || accountCurrencyMap.get(s.accountId) || baseCurrency;
-    const val = convertCurrency(Number(s.totalValue), accCurrency, baseCurrency, rates);
-
-    const accountFlows = cashFlowsByAccountDate.get(s.accountId);
-    const rawFlow = accountFlows?.get(dateKey) || 0;
-    const flow = convertCurrency(rawFlow, accCurrency, baseCurrency, rates);
-
-    const existing = dateMap.get(dateKey) || { totalValue: 0, cashFlow: 0 };
-    existing.totalValue += val;
-    existing.cashFlow += flow;
-    dateMap.set(dateKey, existing);
-  }
+  const totalsByDate = combineDailyTotals(
+    snapshots.map((s) => ({ ...s, currency: s.currency || accountCurrencyMap.get(s.accountId) || baseCurrency })),
+    (amt, cur) => convertCurrency(amt, cur, baseCurrency, rates)
+  );
 
   // Ensure latest live totalValue is reflected on the current date
   const todayKey = today.toISOString().split("T")[0];
-  const existingToday = dateMap.get(todayKey);
-  if (existingToday) {
-    existingToday.totalValue = totalValue;
-  } else {
-    const accountFlowsToday = accounts.reduce((sum, a) => {
-      const f = cashFlowsByAccountDate.get(a.id)?.get(todayKey) || 0;
-      return sum + convertCurrency(f, a.currency, baseCurrency, rates);
-    }, 0);
-    dateMap.set(todayKey, { totalValue, cashFlow: accountFlowsToday });
-  }
+  totalsByDate.set(todayKey, totalValue);
 
-  const sortedDates = Array.from(dateMap.keys()).sort();
+  const sortedDates = Array.from(totalsByDate.keys()).sort();
+  const flowsByDate = alignFlowsToDates(rawFlows, sortedDates);
+  const netDeposits = Array.from(flowsByDate.values()).reduce((a, b) => a + b, 0);
+  const dateMap = new Map<string, { totalValue: number; cashFlow: number }>(
+    sortedDates.map((d) => [d, { totalValue: totalsByDate.get(d)!, cashFlow: flowsByDate.get(d) || 0 }])
+  );
+
 
   let initialValue = 0;
   let ytdPnl = totalTradePnl;
   let ytdReturn = 0;
+  let maxDrawdown = 0; // on the TWR index, so deposits/withdrawals don't distort it
 
   if (sortedDates.length > 0) {
     const firstDateStr = sortedDates[0];
@@ -132,6 +115,7 @@ async function getDashboardData() {
 
     // Time-weighted return (TWR)
     let twrFactor = 1;
+    let twrPeak = 1;
     for (let idx = 1; idx < sortedDates.length; idx++) {
       const prevDate = sortedDates[idx - 1];
       const curDate = sortedDates[idx];
@@ -142,6 +126,8 @@ async function getDashboardData() {
       const dailyPnl = curData.totalValue - prevVal - flow;
       const dailyReturn = prevVal > 0 ? dailyPnl / prevVal : 0;
       twrFactor *= (1 + dailyReturn);
+      if (twrFactor > twrPeak) twrPeak = twrFactor;
+      maxDrawdown = Math.max(maxDrawdown, ((twrPeak - twrFactor) / twrPeak) * 100);
     }
 
     if (sortedDates.length > 1) {
@@ -163,10 +149,6 @@ async function getDashboardData() {
   const curveData = Array.from(monthlySnapshots.entries())
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([date, value]) => ({ date: date.slice(5) + "月", value }));
-
-  const maxDrawdown = snapshots.length > 0
-    ? Math.max(0, ...snapshots.map((s) => Number(s.maxDrawdown ?? 0)))
-    : 0;
 
   const totalCapital = initialValue + netDeposits;
   const simpleReturn = totalCapital > 0 ? (ytdPnl / totalCapital) * 100 : 0;

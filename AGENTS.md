@@ -133,10 +133,13 @@ pnl          = marketValue - costBasis（统一代数公式，做多做空无需
 - **SELL**：先平多仓 lots（FIFO，平仓盈亏 `(sellPrice - longCost) × closeQty × mult`），再创建/合并空仓 lots。
 - **剩余 lots 加权平均** = `avgCost`（每股）。
 - **costBasis** = `quantity × multiplier × avgCost`（保持真实代数符号）。
+- **拆股/合股（重要教训）**：Flex XML 没有 CorporateAction，成交记录保持拆股前价格。`detectSplits` 从 `DailyPosition` 检测：相邻两日数量变化为整数倍（或 1/整数）、期间无成交、且价格反向变动，则在拆股日前对所有 lots 做 `quantity × f`、`cost ÷ f`。曾因 SNDK 8:1 拆股漏处理，成本被高估 8 倍，未实现亏损虚增约 $11.6k。拆股当天同时有成交时检测会跳过，需手动处理。新增 FIFO 逻辑必须复用 `applySplits`。
+- **已实现盈亏按年**：`calculateRealizedPnl(accountIds, year?)` 全部成交都参与配对，但仅统计该年（UTC）发生的平仓；仪表盘传当前年份。已实现不含股息/利息/费用/预扣税，故「已实现+未实现」与权益法总盈亏会有小额差异，**总盈亏以权益法（当前资产 - 年内总本金）为准**。
+- **无成交记录的持仓成本**：赠股成本为 0（正常）；历史买入但库中无成交的（如 QQQM）需手动插入 Trade，id 用 `manual-<SYMBOL>-<YYYYMMDD>`，IBKR 同步按 transactionId upsert，不会覆盖或删除。
 
 ### 汇率转换与货币换算
 
-统一从 `@/lib/prices/exchange-rate` 导入 `convertCurrency` 与 `getLatestRatesMap`，禁止在各页面局部私有实现。
+统一从 `@/lib/prices/exchange-rate` 导入 `convertCurrency` 与 `getLatestRatesMap`，禁止在各页面局部私有实现。缺汇率时 `convertCurrency` 返回原金额并在服务端日志输出一次 `[exchange-rate] No rate for X -> Y`，看到该日志必须先补汇率。
 
 ### 收益率核算与复盘归因体系
 
@@ -145,6 +148,10 @@ pnl          = marketValue - costBasis（统一代数公式，做多做空无需
   - `今年总盈亏 = 当前资产 - 年内总本金`
   - `简单收益率 = 今年总盈亏 / 年内总本金`
   - `时间加权收益率 (TWR) = ∏(1 + dailyReturn) - 1`（每日剔除出入金：`dailyPnl = totalValue - prevTotalValue - cashFlow`）
+- **最大回撤**：必须基于剔除出入金的 TWR 净值曲线（`peak/twrIndex`），禁止用含入金的总资产（入金会掩盖回撤，出金会造成假回撤）。仪表盘与复盘页均已如此；Snapshot 表 `maxDrawdown` 字段仍为旧算法，页面不读取。
+- **TWR 与简单收益率差异是正常的**：资金持续入金时两者会明显分开（TWR 不受资金规模影响，简单收益率按全部本金）。
+- **出入金对齐与多账户合并**（`portfolio/calc.ts`）：`alignFlowsToDates` 将出入金归到当日或之后首个快照日，首日及之前（已含在期初）、末日之后的丢弃，使净入金与 TWR 扣除一致；`combineDailyTotals` 多账户某日缺快照时沿用其上一次值，避免假跳变。新页面合并快照/出入金必须用这两个函数。
+- **Snapshot.cumulativeReturn**：为每日（已剔除出入金）收益率连乘，口径同 TWR。
 - **复盘分析「标的盈亏排行」**：
   - 分类切换：支持 `全部 / 盈利榜 / 亏损榜` Tab，移除硬编码 `slice(0, 15)` 截断。
   - 核心指标明确区分：

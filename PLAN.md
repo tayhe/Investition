@@ -179,6 +179,15 @@
 - **全项目做空成本代数负值一致性**：修正 `calculateFifoCostBasis` 和 CSV 导入中空头总成本为代数负值 `quantity * multiplier * avgCost`，消除潜在正负符号混乱。
 - **手动 XML 导入流水线对齐**：补齐 `updatePositionsWithFifo`、`storeDailyPositions` 和 `storeDailySnapshotsFromXml`，确保手动导入与自动同步享受完全一致的完整 5 步数据处理流水线。
 
+### 4.20 计算公式审计与修复 ✅
+- **拆股处理**：`fifo.ts` 新增 `detectSplits` / `applySplits`（见 AGENTS.md），修复 SNDK 8:1 拆股导致未实现盈亏虚增约 $11.6k、与总盈亏矛盾的问题；已重算存量持仓成本。
+- **QQQM 缺失成本**：手动补 Trade `manual-QQQM-20251230`（0.5 股 @ 256.2）；IBKR 赠股成本保持 0。
+- **最大回撤**：仪表盘与复盘页改用 TWR 净值曲线计算（原用含入金总资产，约 37.5% → 约 42.4%）。
+- **缺汇率告警**：`convertCurrency` 查不到汇率时按币种对输出一次错误日志。
+- **已实现盈亏按年筛选**：`calculateRealizedPnl(accountIds, year?)`，仪表盘传当前年份。
+- **出入金对齐 / 多账户缺快照**：`alignFlowsToDates`、`combineDailyTotals`；`cumulativeReturn` 改为每日收益率连乘。
+- **已知遗留**：已实现盈亏不含股息/利息/费用/预扣税（约 +$17）；拆股当日有成交时需手动处理；Snapshot 表 `maxDrawdown` 字段为旧算法（未被读取）。
+
 ---
 
 ## 五、待完成工作

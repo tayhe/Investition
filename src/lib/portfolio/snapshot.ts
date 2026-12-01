@@ -82,24 +82,26 @@ export async function createDailySnapshot(accountId: string, date: Date) {
     }
   }
 
-  const firstSnapshot = await db.snapshot.findFirst({
-    where: { accountId },
-    orderBy: { date: "asc" },
-  });
-
-  let cumulativeReturn = null;
-  if (firstSnapshot && !firstSnapshot.totalValue.isZero()) {
-    cumulativeReturn = totalValue
-      .sub(firstSnapshot.totalValue)
-      .div(firstSnapshot.totalValue.abs())
-      .mul(100);
-  }
-
   const allSnapshots = await db.snapshot.findMany({
     where: { accountId },
     orderBy: { date: "asc" },
     select: { totalValue: true },
   });
+
+  // Cumulative return chains the (cash-flow-adjusted) daily returns, like TWR
+  let cumulativeReturn = null;
+  const priorSnapshots = await db.snapshot.findMany({
+    where: { accountId, date: { lt: date } },
+    select: { dailyReturn: true },
+  });
+  if (priorSnapshots.length > 0 || dailyReturn) {
+    let factor = new Decimal(1);
+    for (const s of priorSnapshots) {
+      if (s.dailyReturn) factor = factor.mul(new Decimal(1).add(s.dailyReturn.div(100)));
+    }
+    if (dailyReturn) factor = factor.mul(new Decimal(1).add(dailyReturn.div(100)));
+    cumulativeReturn = factor.sub(1).mul(100);
+  }
 
   let maxDrawdown = new Decimal(0);
   let peak = new Decimal(0);

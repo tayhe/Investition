@@ -4,7 +4,7 @@ import { getLatestPrices } from "@/lib/prices/cache";
 import { parseCashFlowsByDate, parseCommissionsByDate } from "@/lib/ibkr/flex";
 import { convertCurrency, getLatestRatesMap } from "@/lib/prices/exchange-rate";
 import { AnalyticsCharts } from "./_components/analytics-charts";
-import { calculatePositionMetrics } from "@/lib/portfolio/calc";
+import { calculatePositionMetrics, combineDailyTotals, alignFlowsToDates } from "@/lib/portfolio/calc";
 
 async function getAnalyticsData() {
   const session = await auth();
@@ -117,27 +117,27 @@ async function getAnalyticsData() {
     recordCommission(dateStr, comm, 1);
   }
 
-  // Combine multi-account snapshots by date
+  // Combine multi-account snapshots by date (carrying forward missing accounts)
   const accountCurrencyMap = new Map(accounts.map((a) => [a.id, a.currency]));
-  const dateMap = new Map<string, { totalValue: number; cashFlow: number }>();
+  const totalsByDate = combineDailyTotals(
+    snapshots.map((s) => ({ ...s, currency: s.currency || accountCurrencyMap.get(s.accountId) || baseCurrency })),
+    (amt, cur) => convertCurrency(amt, cur, baseCurrency, rates)
+  );
+  const sortedDates = Array.from(totalsByDate.keys()).sort();
 
-  for (const s of snapshots) {
-    const dateKey = s.date.toISOString().split("T")[0];
-    const accCurrency = s.currency || accountCurrencyMap.get(s.accountId) || baseCurrency;
-    const val = convertCurrency(Number(s.totalValue), accCurrency, baseCurrency, rates);
-
-    const accountFlows = cashFlowsByAccountDate.get(s.accountId);
-    const rawFlow = accountFlows?.get(dateKey) || 0;
-    const flow = convertCurrency(rawFlow, accCurrency, baseCurrency, rates);
-
-    const existing = dateMap.get(dateKey) || { totalValue: 0, cashFlow: 0 };
-    existing.totalValue += val;
-    existing.cashFlow += flow;
-    dateMap.set(dateKey, existing);
+  const rawFlows = new Map<string, number>();
+  for (const [accountId, flows] of cashFlowsByAccountDate) {
+    const accCurrency = accountCurrencyMap.get(accountId) || baseCurrency;
+    for (const [dateStr, amt] of flows) {
+      rawFlows.set(dateStr, (rawFlows.get(dateStr) || 0) + convertCurrency(amt, accCurrency, baseCurrency, rates));
+    }
   }
-
-  const sortedDates = Array.from(dateMap.keys()).sort();
-  let peak = 0;
+  const flowsByDate = alignFlowsToDates(rawFlows, sortedDates);
+  const dateMap = new Map<string, { totalValue: number; cashFlow: number }>(
+    sortedDates.map((d) => [d, { totalValue: totalsByDate.get(d)!, cashFlow: flowsByDate.get(d) || 0 }])
+  );
+  let twrIndex = 1;
+  let peak = 1;
   let runningMaxDrawdown = 0;
   const combinedSnapshots = sortedDates.map((dateStr, idx) => {
     const data = dateMap.get(dateStr)!;
@@ -146,11 +146,11 @@ async function getAnalyticsData() {
     const dailyPnl = idx > 0 ? data.totalValue - prevVal - data.cashFlow : 0;
     const dailyReturn = idx > 0 && prevVal > 0 ? (dailyPnl / prevVal) * 100 : 0;
 
-    if (data.totalValue > peak) peak = data.totalValue;
-    if (peak > 0) {
-      const dd = ((peak - data.totalValue) / peak) * 100;
-      if (dd > runningMaxDrawdown) runningMaxDrawdown = dd;
-    }
+    // Drawdown on the TWR index so deposits/withdrawals don't distort it
+    twrIndex *= 1 + dailyReturn / 100;
+    if (twrIndex > peak) peak = twrIndex;
+    const dd = ((peak - twrIndex) / peak) * 100;
+    if (dd > runningMaxDrawdown) runningMaxDrawdown = dd;
 
     const dateComm = commByDate.get(dateStr) || { commission: 0, tradeCount: 0 };
 

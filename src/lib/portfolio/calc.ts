@@ -101,3 +101,51 @@ export function calculatePositionMetrics(
     pnlPercent,
   };
 }
+
+/**
+ * Combines per-account snapshots into one total per date (in base currency).
+ * An account missing a snapshot on a date keeps its last known value, so a gap
+ * in one account doesn't show up as a fake jump in the combined curve.
+ */
+export function combineDailyTotals(
+  snapshots: { accountId: string; date: Date; totalValue: number | { toString(): string }; currency: string }[],
+  toBase: (amount: number, currency: string) => number
+): Map<string, number> {
+  const byDate = new Map<string, Map<string, number>>();
+  for (const s of snapshots) {
+    const key = s.date.toISOString().split("T")[0];
+    if (!byDate.has(key)) byDate.set(key, new Map());
+    byDate.get(key)!.set(s.accountId, toBase(Number(s.totalValue), s.currency));
+  }
+  const lastByAccount = new Map<string, number>();
+  const totals = new Map<string, number>();
+  for (const date of [...byDate.keys()].sort()) {
+    for (const [accountId, v] of byDate.get(date)!) lastByAccount.set(accountId, v);
+    let sum = 0;
+    for (const v of lastByAccount.values()) sum += v;
+    totals.set(date, sum);
+  }
+  return totals;
+}
+
+/**
+ * Assigns each external cash flow to the first snapshot date on/after it.
+ * Flows on or before the first date are already inside the opening value, and
+ * flows after the last date are not yet reflected, so both are dropped. This keeps
+ * net deposits and the TWR cash-flow adjustment consistent with each other.
+ */
+export function alignFlowsToDates(
+  flows: Map<string, number>,
+  sortedDates: string[]
+): Map<string, number> {
+  const aligned = new Map<string, number>();
+  if (sortedDates.length === 0) return aligned;
+  const first = sortedDates[0];
+  for (const [flowDate, amt] of flows) {
+    if (flowDate <= first) continue;
+    const target = sortedDates.find((d) => d >= flowDate);
+    if (!target) continue;
+    aligned.set(target, (aligned.get(target) || 0) + amt);
+  }
+  return aligned;
+}
