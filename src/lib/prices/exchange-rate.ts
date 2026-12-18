@@ -26,21 +26,6 @@ export async function fetchExchangeRates() {
   const results = { updated: 0, skipped: 0, errors: [] as string[] };
 
   for (const [base, quote] of PAIRS) {
-    const existing = await db.exchangeRate.findUnique({
-      where: {
-        baseCurrency_quoteCurrency_date: {
-          baseCurrency: base,
-          quoteCurrency: quote,
-          date: today,
-        },
-      },
-    });
-
-    if (existing) {
-      results.skipped++;
-      continue;
-    }
-
     try {
       const symbol = `${base}${quote}=X`;
       const data = await yahooFinance.quote(symbol) as Record<string, unknown> | null;

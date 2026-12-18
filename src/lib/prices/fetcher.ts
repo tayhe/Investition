@@ -1,6 +1,6 @@
 import YahooFinance from "yahoo-finance2";
 import { db } from "@/lib/db";
-import { getToday } from "@/lib/utils";
+import { getToday, toDateInTimezone } from "@/lib/utils";
 
 const yahooFinance = new YahooFinance();
 
@@ -45,12 +45,24 @@ function toYahooSymbol(ibkrSymbol: string, exchange: string): string | null {
   return ibkrSymbol;
 }
 
-async function needsPriceUpdate(securityId: string, today: Date): Promise<boolean> {
-  const existing = await db.price.findUnique({
-    where: { securityId_date: { securityId, date: today } },
-    select: { id: true },
-  });
-  return !existing;
+function resolveQuoteDate(rawQuote: Record<string, unknown>, fallback: Date): Date {
+  const marketTime = rawQuote.regularMarketTime;
+  const tz = (rawQuote.exchangeTimezoneName as string) || "America/New_York";
+
+  if (marketTime instanceof Date && !Number.isNaN(marketTime.getTime())) {
+    return toDateInTimezone(marketTime, tz);
+  }
+  if (typeof marketTime === "number" && Number.isFinite(marketTime)) {
+    const ms = marketTime > 1e12 ? marketTime : marketTime * 1000;
+    return toDateInTimezone(new Date(ms), tz);
+  }
+  if (typeof marketTime === "string") {
+    const parsed = new Date(marketTime);
+    if (!Number.isNaN(parsed.getTime())) {
+      return toDateInTimezone(parsed, tz);
+    }
+  }
+  return fallback;
 }
 
 export async function fetchPrices() {
@@ -68,11 +80,6 @@ export async function fetchPrices() {
       continue;
     }
 
-    if (!(await needsPriceUpdate(sec.id, today))) {
-      results.skipped++;
-      continue;
-    }
-
     try {
       const raw = await yahooFinance.quote(yahooSymbol) as Record<string, unknown> | null;
       const price = raw?.regularMarketPrice as number | undefined;
@@ -83,9 +90,10 @@ export async function fetchPrices() {
 
       const rawQuote = raw!;
       const close = price;
+      const priceDate = resolveQuoteDate(rawQuote, today);
 
       await db.price.upsert({
-        where: { securityId_date: { securityId: sec.id, date: today } },
+        where: { securityId_date: { securityId: sec.id, date: priceDate } },
         update: {
           close,
           open: (rawQuote.regularMarketOpen as number) ?? null,
@@ -95,7 +103,7 @@ export async function fetchPrices() {
         },
         create: {
           securityId: sec.id,
-          date: today,
+          date: priceDate,
           close,
           open: (rawQuote.regularMarketOpen as number) ?? null,
           high: (rawQuote.regularMarketDayHigh as number) ?? null,

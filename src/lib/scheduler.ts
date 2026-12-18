@@ -89,11 +89,15 @@ export function startScheduler() {
 
   log("Starting scheduler...");
 
-  cron.schedule("0 */4 * * *", runPriceUpdate, { timezone: "America/New_York" });
-  log("Scheduled: price update every 4 hours (NYSE timezone)");
+  cron.schedule("30 16 * * 1-5", runPriceUpdate, { timezone: "America/New_York" });
+  cron.schedule("30 18 * * 1-5", runPriceUpdate, { timezone: "America/New_York" });
+  cron.schedule("15 3 * * *", runPriceUpdate, { timezone: "America/New_York" });
+  log("Scheduled: price update at 16:30 & 18:30 (Mon-Fri) and 03:15 daily (NYSE timezone)");
 
-  cron.schedule("0 */4 * * *", runExchangeRateUpdate, { timezone: "America/New_York" });
-  log("Scheduled: exchange rate update every 4 hours");
+  cron.schedule("30 16 * * 1-5", runExchangeRateUpdate, { timezone: "America/New_York" });
+  cron.schedule("30 18 * * 1-5", runExchangeRateUpdate, { timezone: "America/New_York" });
+  cron.schedule("15 3 * * *", runExchangeRateUpdate, { timezone: "America/New_York" });
+  log("Scheduled: exchange rate update at 16:30 & 18:30 (Mon-Fri) and 03:15 daily (NYSE timezone)");
 
   cron.schedule("0 3 * * *", runIbkrSync, { timezone: "America/New_York" });
   log("Scheduled: IBKR Flex sync daily at 03:00 NYSE time");
